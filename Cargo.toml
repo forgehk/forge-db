@@ -1,0 +1,21 @@
+[package]
+name = "forge-db"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded LSM-tree key-value store with a crash simulator. No dependencies."
+license = "MIT"
+repository = "https://github.com/forgehk/forge-db"
+rust-version = "1.82"
+
+[lib]
+name = "forgedb"
+path = "src/lib.rs"
+
+[[bin]]
+name = "forge-db"
+path = "src/bin/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
