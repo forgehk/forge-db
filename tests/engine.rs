@@ -342,3 +342,33 @@ fn a_real_directory_holds_the_data_between_runs() {
     assert_eq!(names.iter().filter(|name| name.ends_with(".wal")).count(), 1, "{names:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_directory_can_be_open_in_only_one_handle_at_a_time() {
+    let dir = std::env::temp_dir().join(format!("forge-db-lock-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut db = Db::open_dir(&dir, Options::default()).unwrap();
+    db.put("held", "yes").unwrap();
+
+    // A second handle in the same process is refused, and so is another process.
+    match Db::open_dir(&dir, Options::default()) {
+        Err(Error::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}"),
+        Err(err) => panic!("expected a lock error, got {err}"),
+        Ok(_) => panic!("a second handle opened a locked directory"),
+    }
+    let other = std::process::Command::new(env!("CARGO_BIN_EXE_forge-db")).arg(&dir).args(["get", "held"]).output().unwrap();
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("already open"), "{}", String::from_utf8_lossy(&other.stderr));
+
+    // The refused attempts changed nothing, and closing the handle releases the lock.
+    assert_eq!(db.get("held").unwrap(), Some(b"yes".to_vec()));
+    drop(db);
+    let db = Db::open_dir(&dir, Options::default()).unwrap();
+    assert_eq!(db.get("held").unwrap(), Some(b"yes".to_vec()));
+    drop(db);
+
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(names.contains(&"LOCK".to_string()), "{names:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
