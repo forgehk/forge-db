@@ -44,7 +44,7 @@ Needs Rust 1.82 or newer and nothing else.
 
 ```bash
 git clone https://github.com/forgehk/forge-db && cd forge-db
-cargo test --release                              # 67 tests, about ten seconds
+cargo test --release                              # 68 tests, about ten seconds
 cargo run --release -- torture --seeds 500        # the crash simulator
 cargo run --release -- /tmp/bench-dir bench       # the benchmark, in a fresh directory
 ```
@@ -96,6 +96,7 @@ A read checks the memtable, then level 0 from newest to oldest, then one table p
 | `NNNNNN.wal` | One checksummed record per batch. Replay stops at the first record that is cut short or fails its checksum. | [`wal.rs`](src/wal.rs) |
 | `NNNNNN.sst` | Sorted entries in checksummed blocks, then a Bloom filter, a block index and a footer. Never modified once written. | [`sstable.rs`](src/sstable.rs), [`bloom.rs`](src/bloom.rs) |
 | `MANIFEST` | Which tables are live, at which level, and which log is current. Replaced whole, never edited. | [`manifest.rs`](src/manifest.rs) |
+| `LOCK` | Empty. Held with an exclusive lock while a handle has the directory open, so a second handle, in the same process or another, is refused. | [`fs.rs`](src/fs.rs) |
 
 The engine itself, including flush, recovery and compaction, is [`db.rs`](src/db.rs). The simulated disk is in [`fs.rs`](src/fs.rs) and the checker is [`torture.rs`](src/torture.rs).
 
@@ -159,7 +160,7 @@ The suite also turns the disk into a liar: one that reports success for file syn
 
 ### Tests
 
-67 tests: 37 unit tests beside the code, 17 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
+68 tests: 37 unit tests beside the code, 18 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
 
 ### Benchmark
 
@@ -181,7 +182,7 @@ The synced figure measures that VM's disk more than this code. I have not compar
 - **No snapshots, no transactions.** A batch is atomic and that is all. A scan borrows the handle, so nothing can be written while it is open.
 - **No block cache, no compression.** Every lookup that reaches a table reads a block and checks its checksum again, leaning on the operating system's page cache.
 - **Every table's index and filter stay in memory** for as long as the table is live.
-- **Nothing stops two processes opening the same directory.** There is no lock file. Don't.
+- **One handle per directory.** Opening takes an exclusive lock on a `LOCK` file (`flock` on Unix, an unshared handle on Windows), and a second open fails until the first handle is dropped. The lock is advisory on Unix: it stops another forge-db, not a program that edits the files by hand. Network file systems may not honour it.
 - **Log replay stops at the first bad record.** That is right for a torn tail. Damage in the middle of a log would also cut off the good records after it, without an error.
 - **Corruption is detected, not repaired.** A bad block in a table or a bad manifest is an error, and there is no repair tool.
 - **The disk model has limits.** It never damages synced bytes, never reorders directory changes, and does not model a sync that fails and leaves the cache in an unknown state. After any storage error the handle refuses further writes and has to be reopened, which is the conservative answer to that last case.
