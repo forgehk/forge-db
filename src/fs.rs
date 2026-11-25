@@ -56,16 +56,72 @@ pub trait Fs: Send + Sync {
 
 // ------------------------------------------------------------------ the real thing
 
+/// The name of the lock file inside a database directory.
+pub const LOCK: &str = "LOCK";
+
 pub struct RealFs {
     dir: PathBuf,
+    // Held open for as long as this handle lives; dropping it releases the lock.
+    _lock: File,
 }
 
 impl RealFs {
+    /// Use `dir`, creating it if needed, and take an exclusive lock on it.
+    ///
+    /// Fails with [`io::ErrorKind::WouldBlock`] while another handle, in this
+    /// process or any other, has the same directory open. The lock belongs to
+    /// the open file, so the operating system drops it when the process dies.
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<RealFs> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
-        Ok(RealFs { dir })
+        let _lock = lock_dir(&dir)?;
+        Ok(RealFs { dir, _lock })
     }
+}
+
+fn locked(dir: &std::path::Path) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, format!("{} is already open in another handle or process", dir.display()))
+}
+
+#[cfg(unix)]
+fn lock_dir(dir: &std::path::Path) -> io::Result<File> {
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+    // The same values on Linux, macOS and the BSDs.
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(LOCK))?;
+    // SAFETY: flock only reads the descriptor, which `file` keeps open for the duration of the call.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(if err.kind() == io::ErrorKind::WouldBlock { locked(dir) } else { err });
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn lock_dir(dir: &std::path::Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // Opening with no sharing allowed is the lock: nobody else can open the file until this handle closes.
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(LOCK)).map_err(|err| {
+        if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            locked(dir)
+        } else {
+            err
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_dir(dir: &std::path::Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(LOCK))
 }
 
 struct RealWritable(File);
@@ -121,8 +177,10 @@ impl Fs for RealFs {
     fn list(&self) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
-            if let Ok(name) = entry?.file_name().into_string() {
-                names.push(name);
+            // The lock file belongs to this handle, not to the engine.
+            match entry?.file_name().into_string() {
+                Ok(name) if name != LOCK => names.push(name),
+                _ => {}
             }
         }
         names.sort();
@@ -633,6 +691,7 @@ mod tests {
         assert!(handle.read_at(8, 10).is_err());
         real.remove("a").unwrap();
         assert!(!real.exists("a"));
+        drop(real); // Windows will not delete the lock file while it is held
         fs::remove_dir_all(&dir).unwrap();
     }
 }
