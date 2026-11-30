@@ -411,7 +411,21 @@ impl Db {
         for table in self.levels.iter().flatten().filter(in_range) {
             sources.push(Box::new(table.iter(Some(start))));
         }
-        Scan { merged: MergeIter::new(sources), end: end.map(<[u8]>::to_vec), done: false }
+        Scan { merged: MergeIter::new(sources), stop: end.map(<[u8]>::to_vec), descending: false, done: false }
+    }
+
+    /// Iterate the same live entries as [`Db::scan`], in reverse key order: from the last
+    /// key before `end` (or the last key) down to `start` (inclusive).
+    pub fn scan_rev(&self, start: impl AsRef<[u8]>, end: Option<&[u8]>) -> Scan<'_> {
+        let start = start.as_ref();
+        let in_range = |table: &&Arc<Table>| table.largest.as_slice() >= start && end.is_none_or(|end| table.smallest.as_slice() < end);
+        let upper = end.map_or(Bound::Unbounded, Bound::Excluded);
+        let memtable = self.mem.range::<[u8], _>((Bound::Unbounded, upper)).rev().map(|(key, value)| Ok((key.clone(), value.clone())));
+        let mut sources: Vec<Source<'_>> = vec![Box::new(memtable)];
+        for table in self.levels.iter().flatten().filter(in_range) {
+            sources.push(Box::new(table.iter_rev(end)));
+        }
+        Scan { merged: MergeIter::new_rev(sources), stop: Some(start.to_vec()), descending: true, done: false }
     }
 
     /// Write the memtable out as a table now.
@@ -627,11 +641,19 @@ impl Db {
     }
 }
 
-/// An ordered iterator over live entries. Created by [`Db::scan`].
+/// An ordered iterator over live entries. Created by [`Db::scan`] and [`Db::scan_rev`].
 pub struct Scan<'a> {
     merged: MergeIter<'a>,
-    end: Option<Vec<u8>>,
+    /// The bound the scan runs towards: the exclusive end going forward, the inclusive start going back.
+    stop: Option<Vec<u8>>,
+    descending: bool,
     done: bool,
+}
+
+impl Scan<'_> {
+    fn past_stop(&self, key: &[u8]) -> bool {
+        self.stop.as_deref().is_some_and(|stop| if self.descending { key < stop } else { key >= stop })
+    }
 }
 
 impl Iterator for Scan<'_> {
@@ -644,7 +666,7 @@ impl Iterator for Scan<'_> {
                     self.done = true;
                     return Some(Err(err));
                 }
-                Ok((key, _)) if self.end.as_ref().is_some_and(|end| key >= *end) => self.done = true,
+                Ok((key, _)) if self.past_stop(&key) => self.done = true,
                 Ok((key, Some(value))) => return Some(Ok((key, value))),
                 Ok((_, None)) => {}
             }
