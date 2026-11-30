@@ -24,6 +24,8 @@ fn all(db: &Db) -> Vec<(String, String)> {
         .collect()
 }
 
+type ScanFn<'a> = dyn Fn(&str, Option<&str>) -> Vec<(String, String)> + 'a;
+
 fn tables(fs: &SimFs) -> Vec<String> {
     fs.list().unwrap().into_iter().filter(|name| name.ends_with(".sst")).collect()
 }
@@ -125,20 +127,32 @@ fn scan_honours_its_bounds_across_the_memtable_and_every_level() {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
-    let scan = |from: &str, to: Option<&str>| -> Vec<(String, String)> {
-        db.scan(from, to.map(str::as_bytes))
-            .map(|entry| entry.map(|(k, v)| (String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap())).unwrap())
-            .collect()
+    let text = |entry: forgedb::Result<(Vec<u8>, Vec<u8>)>| {
+        entry.map(|(k, v)| (String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap())).unwrap()
     };
+    let scan = |from: &str, to: Option<&str>| -> Vec<(String, String)> { db.scan(from, to.map(str::as_bytes)).map(text).collect() };
+    let scan_rev = |from: &str, to: Option<&str>| -> Vec<(String, String)> { db.scan_rev(from, to.map(str::as_bytes)).map(text).collect() };
     assert_eq!(all(&db), expected("", None));
-    for (from, to) in
-        [(key(40), Some(key(41))), (key(100), Some(key(180))), (key(250), None), ("key/".to_string(), Some("key/00010".to_string()))]
-    {
-        assert_eq!(scan(&from, to.as_deref()), expected(&from, to.as_deref()), "{from}..{to:?}");
+    for (from, to) in [
+        (key(40), Some(key(41))),
+        (key(100), Some(key(180))),
+        (key(250), None),
+        ("key/".to_string(), Some("key/00010".to_string())),
+        (String::new(), None),
+        (key(7), Some(key(299))),
+    ] {
+        let mut want = expected(&from, to.as_deref());
+        assert_eq!(scan(&from, to.as_deref()), want, "{from}..{to:?}");
+        want.reverse();
+        assert_eq!(scan_rev(&from, to.as_deref()), want, "{from}..{to:?} reversed");
     }
-    assert!(scan(&key(180), Some(&key(100))).is_empty(), "an inverted range is empty");
-    assert!(scan("zzz", None).is_empty());
-    assert_eq!(scan(&key(40), Some(&key(40))), vec![], "the end bound is exclusive");
+    let both: [&ScanFn; 2] = [&scan, &scan_rev];
+    for scan in both {
+        assert!(scan(&key(180), Some(&key(100))).is_empty(), "an inverted range is empty");
+        assert!(scan("zzz", None).is_empty());
+        assert!(scan("", Some("a")).is_empty());
+        assert_eq!(scan(&key(40), Some(&key(40))), vec![], "the end bound is exclusive");
+    }
 }
 
 #[test]
