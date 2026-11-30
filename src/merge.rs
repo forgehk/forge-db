@@ -3,8 +3,9 @@
 //! Reads and compaction both need this. Sources are given newest first; when two
 //! sources hold the same key, the earlier source wins and the others are skipped.
 //! Deletion markers come through as `None` so the caller decides what they mean.
+//! The same merge runs backwards over sources sorted in descending key order.
 
-use std::cmp::Reverse;
+use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::{Op, Result};
@@ -12,25 +13,60 @@ use crate::{Op, Result};
 pub type Source<'a> = Box<dyn Iterator<Item = Result<Op>> + 'a>;
 
 /// The head of one source: its key, the source's rank, and the value.
-type Head = (Vec<u8>, usize, Option<Vec<u8>>);
+struct Head {
+    key: Vec<u8>,
+    source: usize,
+    value: Option<Vec<u8>>,
+    descending: bool,
+}
+
+impl Ord for Head {
+    /// The heap pops the greatest head: the key that comes next in the merge's
+    /// direction, and for equal keys the newest source.
+    fn cmp(&self, other: &Head) -> Ordering {
+        let by_key = if self.descending { self.key.cmp(&other.key) } else { other.key.cmp(&self.key) };
+        by_key.then(other.source.cmp(&self.source))
+    }
+}
+
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Head) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Head {
+    fn eq(&self, other: &Head) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Head {}
 
 pub struct MergeIter<'a> {
     sources: Vec<Source<'a>>,
-    /// The next entry of each live source, smallest key first, then newest source first.
-    heap: BinaryHeap<Reverse<Head>>,
+    /// The next entry of each live source, next key first, then newest source first.
+    heap: BinaryHeap<Head>,
+    descending: bool,
     primed: bool,
     failed: bool,
 }
 
 impl<'a> MergeIter<'a> {
+    /// Merge sources that each yield keys in ascending order.
     pub fn new(sources: Vec<Source<'a>>) -> MergeIter<'a> {
-        MergeIter { heap: BinaryHeap::with_capacity(sources.len()), sources, primed: false, failed: false }
+        MergeIter { heap: BinaryHeap::with_capacity(sources.len()), sources, descending: false, primed: false, failed: false }
+    }
+
+    /// Merge sources that each yield keys in descending order. The output is descending too.
+    pub fn new_rev(sources: Vec<Source<'a>>) -> MergeIter<'a> {
+        MergeIter { descending: true, ..MergeIter::new(sources) }
     }
 
     fn pull(&mut self, source: usize) -> Result<()> {
         if let Some(entry) = self.sources[source].next() {
             let (key, value) = entry?;
-            self.heap.push(Reverse((key, source, value)));
+            self.heap.push(Head { key, source, value, descending: self.descending });
         }
         Ok(())
     }
@@ -42,12 +78,12 @@ impl<'a> MergeIter<'a> {
                 self.pull(source)?;
             }
         }
-        let Some(Reverse((key, source, value))) = self.heap.pop() else {
+        let Some(Head { key, source, value, .. }) = self.heap.pop() else {
             return Ok(None);
         };
         self.pull(source)?;
-        while self.heap.peek().is_some_and(|Reverse((next, _, _))| *next == key) {
-            let Reverse((_, older, _)) = self.heap.pop().unwrap();
+        while self.heap.peek().is_some_and(|next| next.key == key) {
+            let older = self.heap.pop().unwrap().source;
             self.pull(older)?;
         }
         Ok(Some((key, value)))
@@ -104,6 +140,22 @@ mod tests {
             collect(merged),
             vec![pair("a", Some("1")), pair("b", Some("new")), pair("c", Some("3")), pair("d", None), pair("e", Some("5"))]
         );
+    }
+
+    #[test]
+    fn a_descending_merge_is_the_ascending_one_reversed() {
+        let sources = [
+            vec![("b", Some("new")), ("d", None)],
+            vec![("a", Some("1")), ("b", Some("old")), ("c", Some("3"))],
+            vec![("b", Some("oldest")), ("d", Some("4")), ("e", Some("5"))],
+        ];
+        let mut forward = collect(MergeIter::new(sources.iter().map(|entries| source(entries)).collect()));
+        forward.reverse();
+        let reversed: Vec<Vec<(&str, Option<&str>)>> = sources.iter().map(|entries| entries.iter().rev().copied().collect()).collect();
+        let backward = collect(MergeIter::new_rev(reversed.iter().map(|entries| source(entries)).collect()));
+        assert_eq!(backward, forward);
+        assert_eq!(backward[1], pair("d", None), "the newest source still wins");
+        assert_eq!(backward[3], pair("b", Some("new")));
     }
 
     #[test]
