@@ -44,7 +44,7 @@ Needs Rust 1.82 or newer and nothing else.
 
 ```bash
 git clone https://github.com/forgehk/forge-db && cd forge-db
-cargo test --release                              # 68 tests, about ten seconds
+cargo test --release                              # 70 tests, about ten seconds
 cargo run --release -- torture --seeds 500        # the crash simulator
 cargo run --release -- /tmp/bench-dir bench       # the benchmark, in a fresh directory
 ```
@@ -65,6 +65,7 @@ assert_eq!(db.get("user/2")?, Some(b"grace".to_vec()));
 for entry in db.scan("user/", Some(b"user0")) {    // ordered, start inclusive, end exclusive
     let (key, value) = entry?;
 }
+let newest = db.scan_rev("user/", Some(b"user0")).next(); // same bounds, last key first
 ```
 
 ## How it works
@@ -89,7 +90,7 @@ for entry in db.scan("user/", Some(b"user0")) {    // ordered, start inclusive, 
       +-----------------------+
 ```
 
-A read checks the memtable, then level 0 from newest to oldest, then one table per deeper level. Each table carries a Bloom filter and an index of its blocks, so a lookup for a key the table does not hold usually costs no disk read, and a lookup that hits reads exactly one block.
+A read checks the memtable, then level 0 from newest to oldest, then one table per deeper level. A scan merges all of them in key order, forwards or backwards; going backwards, each table reads its blocks from the end of the range down. Each table carries a Bloom filter and an index of its blocks, so a lookup for a key the table does not hold usually costs no disk read, and a lookup that hits reads exactly one block.
 
 | File | What it holds | Code |
 | --- | --- | --- |
@@ -160,7 +161,7 @@ The suite also turns the disk into a liar: one that reports success for file syn
 
 ### Tests
 
-68 tests: 37 unit tests beside the code, 18 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
+70 tests: 39 unit tests beside the code, 18 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
 
 ### Benchmark
 
