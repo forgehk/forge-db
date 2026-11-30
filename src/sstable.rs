@@ -260,6 +260,16 @@ impl Table {
         };
         TableIter { table: self.clone(), next_block, current: Vec::new().into_iter(), start: start.map(<[u8]>::to_vec), failed: false }
     }
+
+    /// Iterate entries in reverse key order, starting at the last key before `end`.
+    pub fn iter_rev(self: &Arc<Table>, end: Option<&[u8]>) -> TableRevIter {
+        // The first block whose last key reaches `end` may still hold keys below it, so start there.
+        let blocks_left = match end {
+            Some(key) => (self.index.partition_point(|entry| entry.last_key.as_slice() < key) + 1).min(self.index.len()),
+            None => self.index.len(),
+        };
+        TableRevIter { table: self.clone(), blocks_left, current: Vec::new().into_iter(), end: end.map(<[u8]>::to_vec), failed: false }
+    }
 }
 
 fn read_checked(file: &dyn RandomAccessFile, offset: u64, len: u32) -> std::result::Result<Vec<u8>, ()> {
@@ -302,6 +312,47 @@ impl Iterator for TableIter {
                 Ok(entries) => {
                     self.current = entries.into_iter();
                     self.next_block += 1;
+                }
+                Err(err) => {
+                    self.failed = true;
+                    return Some(Err(err));
+                }
+            }
+        }
+    }
+}
+
+pub struct TableRevIter {
+    table: Arc<Table>,
+    /// Blocks not read yet; the next one to read is `blocks_left - 1`.
+    blocks_left: usize,
+    current: std::vec::IntoIter<Op>,
+    end: Option<Vec<u8>>,
+    failed: bool,
+}
+
+impl Iterator for TableRevIter {
+    type Item = Result<Op>;
+
+    fn next(&mut self) -> Option<Result<Op>> {
+        loop {
+            if self.failed {
+                return None;
+            }
+            if let Some(entry) = self.current.next_back() {
+                if self.end.as_ref().is_some_and(|end| entry.0 >= *end) {
+                    continue;
+                }
+                self.end = None;
+                return Some(Ok(entry));
+            }
+            if self.blocks_left == 0 {
+                return None;
+            }
+            match self.table.read_block(self.blocks_left - 1) {
+                Ok(entries) => {
+                    self.current = entries.into_iter();
+                    self.blocks_left -= 1;
                 }
                 Err(err) => {
                     self.failed = true;
@@ -369,6 +420,34 @@ mod tests {
             assert_eq!(first, expect_first);
         }
         assert_eq!(table.iter(Some(&key(900))).count(), 50);
+    }
+
+    #[test]
+    fn reverse_iteration_mirrors_forward_iteration_and_can_end_anywhere() {
+        let fs = SimFs::new(1);
+        let table = build(&fs, "t", 500);
+        let mut forward: Vec<Op> = table.iter(None).map(Result::unwrap).collect();
+        forward.reverse();
+        let backward: Vec<Op> = table.iter_rev(None).map(Result::unwrap).collect();
+        assert_eq!(backward, forward);
+
+        // End at a key that exists (exclusive), between two keys, before the first and after the last.
+        for (end, expect_first) in
+            [(key(400), Some(key(398))), (key(401), Some(key(400))), (b"a".to_vec(), None), (b"z".to_vec(), Some(key(998)))]
+        {
+            let first = table.iter_rev(Some(&end)).next().map(|entry| entry.unwrap().0);
+            assert_eq!(first, expect_first);
+        }
+        assert_eq!(table.iter_rev(Some(&key(100))).count(), 50);
+        // Every block boundary: the entries below each block's last key, and below the key after it.
+        for entry in &table.index {
+            let below = forward.iter().filter(|(key, _)| *key < entry.last_key).count();
+            assert_eq!(table.iter_rev(Some(&entry.last_key)).count(), below);
+            let mut after = entry.last_key.clone();
+            after.push(0);
+            assert_eq!(table.iter_rev(Some(&after)).count(), below + 1);
+        }
+        assert_eq!(build(&fs, "empty", 0).iter_rev(None).count(), 0);
     }
 
     #[test]
