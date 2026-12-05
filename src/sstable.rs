@@ -1,8 +1,8 @@
 //! Sorted string tables: immutable files of sorted keys.
 //!
 //! ```text
-//! data block 0 | crc     entries: klen u32, vlen u32, key, value
-//! data block 1 | crc              (vlen 0xFFFFFFFF marks a deletion)
+//! data block 0 | crc     entries: shared, unshared, vlen + 1 (varints), key suffix, value
+//! data block 1 | crc              (vlen + 1 = 0 marks a deletion)
 //! ...
 //! bloom block  | crc     k u32, bit array
 //! index block  | crc     smallest key, largest key, entry count,
@@ -13,17 +13,24 @@
 //! The index and the Bloom filter are read once when the table is opened. A point
 //! lookup asks the filter, binary-searches the index for the one block that could
 //! hold the key, reads that block and checks its checksum.
+//!
+//! Keys inside a block are prefix-compressed: each entry stores how many leading
+//! bytes it shares with the key before it and only the rest. The first entry of
+//! every block shares nothing, so each block decodes on its own. Tables written
+//! before this format (magic `FORGEDB1`, fixed `klen u32, vlen u32` entries with
+//! vlen 0xFFFFFFFF as the deletion marker) are still read.
 
 use std::sync::Arc;
 
 use crate::bloom::{self, Bloom};
 use crate::fs::{RandomAccessFile, WritableFile};
-use crate::util::{crc32, put_bytes, put_u32, put_u64, Cursor};
+use crate::util::{crc32, put_bytes, put_u32, put_u64, put_varint, Cursor};
 use crate::{Error, Op, Result};
 
-const MAGIC: u64 = 0x3142_4445_4752_4F46; // "FORGEDB1" read as little-endian bytes
+const MAGIC: u64 = 0x3242_4445_4752_4F46; // "FORGEDB2" read as little-endian bytes
+const MAGIC_V1: u64 = 0x3142_4445_4752_4F46; // "FORGEDB1": fixed-width entries, no prefix compression
 const FOOTER_LEN: usize = 32;
-const TOMBSTONE: u32 = u32::MAX;
+const TOMBSTONE_V1: u32 = u32::MAX;
 
 pub struct TableBuilder {
     file: Box<dyn WritableFile>,
@@ -36,6 +43,7 @@ pub struct TableBuilder {
     smallest: Vec<u8>,
     largest: Vec<u8>,
     entries: u64,
+    prefixed: bool,
 }
 
 impl TableBuilder {
@@ -51,7 +59,14 @@ impl TableBuilder {
             smallest: Vec::new(),
             largest: Vec::new(),
             entries: 0,
+            prefixed: true,
         }
+    }
+
+    /// A builder for the old fixed-width format, so tests can check it still reads.
+    #[cfg(test)]
+    fn legacy(file: Box<dyn WritableFile>, block_bytes: usize, bits_per_key: usize) -> TableBuilder {
+        TableBuilder { prefixed: false, ..TableBuilder::new(file, block_bytes, bits_per_key) }
     }
 
     /// Append an entry. Keys must arrive in strictly ascending order.
@@ -60,9 +75,18 @@ impl TableBuilder {
         if self.entries == 0 {
             self.smallest = key.to_vec();
         }
-        put_u32(&mut self.block, key.len() as u32);
-        put_u32(&mut self.block, value.map_or(TOMBSTONE, |v| v.len() as u32));
-        self.block.extend_from_slice(key);
+        if self.prefixed {
+            // `largest` is the previous key; a fresh block starts from nothing.
+            let shared = if self.block.is_empty() { 0 } else { key.iter().zip(&self.largest).take_while(|(a, b)| a == b).count() };
+            put_varint(&mut self.block, shared as u32);
+            put_varint(&mut self.block, (key.len() - shared) as u32);
+            put_varint(&mut self.block, value.map_or(0, |v| v.len() as u32 + 1));
+            self.block.extend_from_slice(&key[shared..]);
+        } else {
+            put_u32(&mut self.block, key.len() as u32);
+            put_u32(&mut self.block, value.map_or(TOMBSTONE_V1, |v| v.len() as u32));
+            self.block.extend_from_slice(key);
+        }
         self.block.extend_from_slice(value.unwrap_or_default());
         self.hashes.push(bloom::hash(key));
         self.largest = key.to_vec();
@@ -129,7 +153,7 @@ impl TableBuilder {
         put_u32(&mut footer, bloom_len);
         put_u64(&mut footer, index_offset);
         put_u32(&mut footer, index_len);
-        put_u64(&mut footer, MAGIC);
+        put_u64(&mut footer, if self.prefixed { MAGIC } else { MAGIC_V1 });
         self.file.append(&footer)?;
         self.file.sync()?;
         Ok(self.offset + FOOTER_LEN as u64)
@@ -151,6 +175,7 @@ pub struct Table {
     file: Arc<dyn RandomAccessFile>,
     index: Vec<IndexEntry>,
     bloom: Bloom,
+    prefixed: bool,
 }
 
 impl Table {
@@ -164,9 +189,11 @@ impl Table {
         let mut cursor = Cursor::new(&footer);
         let (bloom_offset, bloom_len) = (cursor.u64().unwrap(), cursor.u32().unwrap());
         let (index_offset, index_len) = (cursor.u64().unwrap(), cursor.u32().unwrap());
-        if cursor.u64() != Some(MAGIC) {
-            return Err(bad("the footer does not end with the magic number"));
-        }
+        let prefixed = match cursor.u64() {
+            Some(MAGIC) => true,
+            Some(MAGIC_V1) => false,
+            _ => return Err(bad("the footer does not end with the magic number")),
+        };
         let body = size - FOOTER_LEN as u64;
         let fits = |offset: u64, len: u32| offset.checked_add(len as u64 + 4).is_some_and(|end| end <= body);
         if !fits(bloom_offset, bloom_len) || !fits(index_offset, index_len) {
@@ -195,7 +222,7 @@ impl Table {
             (cursor.remaining() == 0).then_some((smallest, largest, entries, index))
         })();
         let (smallest, largest, entries, index) = parsed.ok_or_else(|| bad("the index block is malformed"))?;
-        Ok(Table { number, size, smallest, largest, entries, file, index, bloom })
+        Ok(Table { number, size, smallest, largest, entries, file, index, bloom, prefixed })
     }
 
     /// Look a key up. `Ok(None)` means this table says nothing about the key;
@@ -212,16 +239,10 @@ impl Table {
         let bad = |why: &str| Error::Corruption(format!("table {:06}, block {block}: {why}", self.number));
         let entry = &self.index[block];
         let raw = read_checked(self.file.as_ref(), entry.offset, entry.len).map_err(|_| bad("checksum mismatch"))?;
-        let mut cursor = Cursor::new(&raw);
-        while cursor.remaining() > 0 {
-            let parsed = (|| {
-                let (klen, vlen) = (cursor.u32()?, cursor.u32()?);
-                let found = cursor.take(klen as usize)?;
-                let value = if vlen == TOMBSTONE { None } else { Some(cursor.take(vlen as usize)?) };
-                Some((found, value))
-            })();
-            let (found, value) = parsed.ok_or_else(|| bad("an entry runs past the end of the block"))?;
-            match found.cmp(key) {
+        let mut entries = BlockReader::new(&raw, self.prefixed);
+        while entries.remaining() > 0 {
+            let value = entries.next().ok_or_else(|| bad("an entry is malformed or runs past the end of the block"))?;
+            match entries.key.as_slice().cmp(key) {
                 std::cmp::Ordering::Less => continue,
                 std::cmp::Ordering::Equal => return Ok(Some(value.map(<[u8]>::to_vec))),
                 std::cmp::Ordering::Greater => break,
@@ -238,16 +259,11 @@ impl Table {
         let bad = |why: &str| Error::Corruption(format!("table {:06}, block {block}: {why}", self.number));
         let entry = &self.index[block];
         let raw = read_checked(self.file.as_ref(), entry.offset, entry.len).map_err(|_| bad("checksum mismatch"))?;
-        let mut cursor = Cursor::new(&raw);
+        let mut entries = BlockReader::new(&raw, self.prefixed);
         let mut out = Vec::new();
-        while cursor.remaining() > 0 {
-            let parsed = (|| {
-                let (klen, vlen) = (cursor.u32()?, cursor.u32()?);
-                let key = cursor.take(klen as usize)?.to_vec();
-                let value = if vlen == TOMBSTONE { None } else { Some(cursor.take(vlen as usize)?.to_vec()) };
-                Some((key, value))
-            })();
-            out.push(parsed.ok_or_else(|| bad("an entry runs past the end of the block"))?);
+        while entries.remaining() > 0 {
+            let value = entries.next().ok_or_else(|| bad("an entry is malformed or runs past the end of the block"))?;
+            out.push((entries.key.clone(), value.map(<[u8]>::to_vec)));
         }
         Ok(out)
     }
@@ -269,6 +285,42 @@ impl Table {
             None => self.index.len(),
         };
         TableRevIter { table: self.clone(), blocks_left, current: Vec::new().into_iter(), end: end.map(<[u8]>::to_vec), failed: false }
+    }
+}
+
+/// Walks the entries of one data block in either format, rebuilding each full key in `key`.
+struct BlockReader<'a> {
+    cursor: Cursor<'a>,
+    key: Vec<u8>,
+    prefixed: bool,
+}
+
+impl<'a> BlockReader<'a> {
+    fn new(raw: &'a [u8], prefixed: bool) -> BlockReader<'a> {
+        BlockReader { cursor: Cursor::new(raw), key: Vec::new(), prefixed }
+    }
+
+    fn remaining(&self) -> usize {
+        self.cursor.remaining()
+    }
+
+    /// Decode the next entry into `key` and return its value, `None` inside for a deletion.
+    /// The outer `None` means the entry is malformed.
+    fn next(&mut self) -> Option<Option<&'a [u8]>> {
+        if self.prefixed {
+            let (shared, unshared, vlen) = (self.cursor.varint()? as usize, self.cursor.varint()?, self.cursor.varint()?);
+            if shared > self.key.len() {
+                return None;
+            }
+            self.key.truncate(shared);
+            self.key.extend_from_slice(self.cursor.take(unshared as usize)?);
+            Some(if vlen == 0 { None } else { Some(self.cursor.take(vlen as usize - 1)?) })
+        } else {
+            let (klen, vlen) = (self.cursor.u32()?, self.cursor.u32()?);
+            self.key.clear();
+            self.key.extend_from_slice(self.cursor.take(klen as usize)?);
+            Some(if vlen == TOMBSTONE_V1 { None } else { Some(self.cursor.take(vlen as usize)?) })
+        }
     }
 }
 
@@ -448,6 +500,58 @@ mod tests {
             assert_eq!(table.iter_rev(Some(&after)).count(), below + 1);
         }
         assert_eq!(build(&fs, "empty", 0).iter_rev(None).count(), 0);
+    }
+
+    #[test]
+    fn keys_are_prefix_compressed_and_old_tables_still_read() {
+        let fs = SimFs::new(1);
+        let fill = |mut builder: TableBuilder| {
+            for i in 0..600u32 {
+                let value = format!("value-{i}").into_bytes();
+                builder.add(&key(i * 2), if i % 7 == 3 { None } else { Some(&value) }).unwrap();
+            }
+            builder.finish().unwrap()
+        };
+        let new_size = fill(TableBuilder::new(fs.create("new").unwrap(), 512, 10));
+        let old_size = fill(TableBuilder::legacy(fs.create("old").unwrap(), 512, 10));
+        // "key-000123" shares six or more bytes with its neighbour, and the lengths shrink to one byte each.
+        assert!(new_size * 10 < old_size * 7, "{new_size} bytes prefixed, {old_size} without");
+
+        let new = Arc::new(Table::open(fs.open("new").unwrap(), 1).unwrap());
+        let old = Arc::new(Table::open(fs.open("old").unwrap(), 2).unwrap());
+        assert!(new.prefixed && !old.prefixed);
+        let all = |table: &Arc<Table>| table.iter(None).map(Result::unwrap).collect::<Vec<Op>>();
+        assert_eq!(all(&new), all(&old));
+        assert_eq!(all(&new).len(), 600);
+        assert_eq!(
+            new.iter_rev(Some(&key(500))).map(Result::unwrap).collect::<Vec<_>>(),
+            old.iter_rev(Some(&key(500))).map(Result::unwrap).collect::<Vec<_>>()
+        );
+        for i in 0..1200u32 {
+            assert_eq!(new.get(&key(i)).unwrap(), old.get(&key(i)).unwrap(), "key {i}");
+        }
+    }
+
+    #[test]
+    fn malformed_prefixes_are_refused() {
+        let decode = |raw: &[u8]| -> Option<Vec<Op>> {
+            let mut entries = BlockReader::new(raw, true);
+            let mut out = Vec::new();
+            while entries.remaining() > 0 {
+                let value = entries.next()?;
+                out.push((entries.key.clone(), value.map(<[u8]>::to_vec)));
+            }
+            Some(out)
+        };
+        // "apple" = "v", then "apricot" sharing "ap", then a deletion of "b".
+        let good = [&[0, 5, 2][..], b"applev", &[2, 5, 0], b"ricot", &[0, 1, 0], b"b"].concat();
+        assert_eq!(decode(&good), Some(vec![(b"apple".to_vec(), Some(b"v".to_vec())), (b"apricot".to_vec(), None), (b"b".to_vec(), None)]));
+        // A first entry that claims to share bytes with a key that does not exist.
+        assert_eq!(decode(&[&[3, 2, 1][..], b"ab"].concat()), None);
+        // A later entry that claims more shared bytes than the previous key has.
+        assert_eq!(decode(&[&[0, 1, 1][..], b"a", &[2, 1, 1], b"b"].concat()), None);
+        // A value length that runs past the end.
+        assert_eq!(decode(&[&[0, 1, 9][..], b"ab"].concat()), None);
     }
 
     #[test]
