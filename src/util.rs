@@ -58,6 +58,15 @@ pub fn put_u64(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
+/// A u32 in one to five bytes, seven bits at a time, low bits first. Small numbers take one byte.
+pub fn put_varint(buf: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        buf.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    buf.push(value as u8);
+}
+
 /// A length-prefixed byte string.
 pub fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
     put_u32(buf, bytes.len() as u32);
@@ -96,6 +105,22 @@ impl<'a> Cursor<'a> {
 
     pub fn u64(&mut self) -> Option<u64> {
         self.take(8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    /// Reads `put_varint`. Refuses encodings longer than five bytes or above `u32::MAX`.
+    pub fn varint(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for shift in (0..35).step_by(7) {
+            let byte = self.u8()?;
+            if shift == 28 && byte > 0x0F {
+                return None;
+            }
+            value |= ((byte & 0x7F) as u32) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
     }
 
     pub fn bytes(&mut self) -> Option<&'a [u8]> {
@@ -190,6 +215,34 @@ mod tests {
         put_u32(&mut lying, u32::MAX);
         lying.extend_from_slice(b"short");
         assert_eq!(Cursor::new(&lying).bytes(), None);
+    }
+
+    #[test]
+    fn varints_round_trip_and_reject_overlong_encodings() {
+        let values = [0, 1, 0x7F, 0x80, 300, 0x3FFF, 0x4000, 0x1F_FFFF, 0x20_0000, 0x0FFF_FFFF, 0x1000_0000, u32::MAX];
+        let mut buf = Vec::new();
+        for &value in &values {
+            let before = buf.len();
+            put_varint(&mut buf, value);
+            let expected = match value {
+                0..=0x7F => 1,
+                0x80..=0x3FFF => 2,
+                0x4000..=0x1F_FFFF => 3,
+                0x20_0000..=0x0FFF_FFFF => 4,
+                _ => 5,
+            };
+            assert_eq!(buf.len() - before, expected, "{value:#x}");
+        }
+        let mut cursor = Cursor::new(&buf);
+        for &value in &values {
+            assert_eq!(cursor.varint(), Some(value));
+        }
+        assert_eq!(cursor.remaining(), 0);
+
+        // Cut short, more than 32 bits, or six bytes long: all refused rather than wrapped.
+        assert_eq!(Cursor::new(&[0x80, 0x80]).varint(), None);
+        assert_eq!(Cursor::new(&[0xFF, 0xFF, 0xFF, 0xFF, 0x10]).varint(), None);
+        assert_eq!(Cursor::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00]).varint(), None);
     }
 
     #[test]
