@@ -44,7 +44,7 @@ Needs Rust 1.82 or newer and nothing else.
 
 ```bash
 git clone https://github.com/forgehk/forge-db && cd forge-db
-cargo test --release                              # 70 tests, about ten seconds
+cargo test --release                              # 73 tests, about ten seconds
 cargo run --release -- torture --seeds 500        # the crash simulator
 cargo run --release -- /tmp/bench-dir bench       # the benchmark, in a fresh directory
 ```
@@ -95,7 +95,7 @@ A read checks the memtable, then level 0 from newest to oldest, then one table p
 | File | What it holds | Code |
 | --- | --- | --- |
 | `NNNNNN.wal` | One checksummed record per batch. Replay stops at the first record that is cut short or fails its checksum. | [`wal.rs`](src/wal.rs) |
-| `NNNNNN.sst` | Sorted entries in checksummed blocks, then a Bloom filter, a block index and a footer. Never modified once written. | [`sstable.rs`](src/sstable.rs), [`bloom.rs`](src/bloom.rs) |
+| `NNNNNN.sst` | Sorted entries in checksummed blocks, each key stored as the bytes it does not share with the key before it, then a Bloom filter, a block index and a footer. Never modified once written. | [`sstable.rs`](src/sstable.rs), [`bloom.rs`](src/bloom.rs) |
 | `MANIFEST` | Which tables are live, at which level, and which log is current. Replaced whole, never edited. | [`manifest.rs`](src/manifest.rs) |
 | `LOCK` | Empty. Held with an exclusive lock while a handle has the directory open, so a second handle, in the same process or another, is refused. | [`fs.rs`](src/fs.rs) |
 
@@ -161,7 +161,7 @@ The suite also turns the disk into a liar: one that reports success for file syn
 
 ### Tests
 
-70 tests: 39 unit tests beside the code, 18 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
+73 tests: 42 unit tests beside the code, 18 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
 
 ### Benchmark
 
@@ -175,13 +175,15 @@ One million keys with 100-byte values, inserted in scattered order, default opti
 | Scan | 3.5 to 3.7 million entries |
 | Write, log sync on (20,000 keys) | 7,700 |
 
+The table predates prefix compression of keys inside blocks. Run before and after that change on the same VM, the million-key benchmark's files shrank from 125 MB to 107 MB, present-key reads got about 7% slower, and the other rows moved no more than run-to-run noise.
+
 The synced figure measures that VM's disk more than this code. I have not compared any of this against RocksDB or LevelDB, and would expect to lose. Reproduce with `forge-db <empty dir> bench --keys 1000000`, and add `--sync` for the last row.
 
 ## Tradeoffs and limits
 
 - **One writer, no background work.** A flush or a compaction runs inside the write that triggers it, so that write stalls for as long as the merge takes. Sharing the handle between threads means a mutex around all of it.
 - **No snapshots, no transactions.** A batch is atomic and that is all. A scan borrows the handle, so nothing can be written while it is open.
-- **No block cache, no compression.** Every lookup that reaches a table reads a block and checks its checksum again, leaning on the operating system's page cache.
+- **No block cache, no value compression.** Keys inside a block are stored as the suffix they do not share with the key before it, and that is the only compression. Every lookup that reaches a table reads a block and checks its checksum again, leaning on the operating system's page cache.
 - **Every table's index and filter stay in memory** for as long as the table is live.
 - **One handle per directory.** Opening takes an exclusive lock on a `LOCK` file (`flock` on Unix, an unshared handle on Windows), and a second open fails until the first handle is dropped. The lock is advisory on Unix: it stops another forge-db, not a program that edits the files by hand. Network file systems may not honour it.
 - **Log replay stops at the first bad record.** That is right for a torn tail. Damage in the middle of a log would also cut off the good records after it, without an error.
