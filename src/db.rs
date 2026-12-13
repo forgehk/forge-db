@@ -350,6 +350,26 @@ impl Db {
         self.write(batch)
     }
 
+    /// Delete every live key from `start` (inclusive) to `end` (exclusive, or no
+    /// upper bound if `None`) as one batch: after a crash either all of them are
+    /// gone or none are. Returns how many keys were deleted.
+    ///
+    /// Each key gets its own deletion marker, so the cost grows with the number of
+    /// live keys in the range, and their names are held in memory until the batch
+    /// is written.
+    pub fn delete_range(&mut self, start: impl AsRef<[u8]>, end: Option<&[u8]>) -> Result<usize> {
+        if self.failed {
+            return Err(Error::Failed);
+        }
+        let mut batch = Batch::new();
+        for entry in self.scan(start, end) {
+            batch.delete(entry?.0);
+        }
+        let deleted = batch.len();
+        self.write(batch)?;
+        Ok(deleted)
+    }
+
     /// Apply a batch atomically.
     pub fn write(&mut self, batch: Batch) -> Result<()> {
         for (key, value) in &batch.ops {
