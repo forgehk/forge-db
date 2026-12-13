@@ -443,11 +443,19 @@ impl Db {
             let Some(deepest) = db.levels.iter().rposition(|tables| !tables.is_empty()) else {
                 return Ok(());
             };
-            for level in 0..deepest.max(1) {
+            let target = deepest.max(1);
+            for level in 0..target - 1 {
                 if !db.levels[level].is_empty() {
                     let inputs = db.levels[level].clone();
                     db.compact_tables(level, inputs, false)?;
                 }
+            }
+            // The last step rewrites the whole target level along with the level above it.
+            // Merging in only the tables the level above overlaps would leave deletion
+            // markers behind in the others.
+            let inputs: Vec<Arc<Table>> = db.levels[target - 1].iter().chain(&db.levels[target]).cloned().collect();
+            if !inputs.is_empty() {
+                db.compact_tables(target - 1, inputs, false)?;
             }
             Ok(())
         })
@@ -563,7 +571,11 @@ impl Db {
     fn compact_tables(&mut self, level: usize, inputs: Vec<Arc<Table>>, may_move: bool) -> Result<()> {
         let low = inputs.iter().map(|table| &table.smallest).min().expect("a compaction needs an input").clone();
         let high = inputs.iter().map(|table| &table.largest).max().expect("a compaction needs an input").clone();
-        let overlapped: Vec<Arc<Table>> = self.levels[level + 1].iter().filter(|table| table.overlaps(&low, &high)).cloned().collect();
+        let overlapped: Vec<Arc<Table>> = self.levels[level + 1]
+            .iter()
+            .filter(|table| table.overlaps(&low, &high) && !inputs.iter().any(|input| input.number == table.number))
+            .cloned()
+            .collect();
         let is_input = |table: &Arc<Table>| inputs.iter().chain(&overlapped).any(|input| input.number == table.number);
 
         let mut levels = self.levels.clone();
