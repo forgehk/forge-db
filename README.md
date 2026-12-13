@@ -29,13 +29,13 @@ The crash simulator, 2,000 seeds with a sync after every write:
 ```console
 $ forge-db torture --seeds 2000
 2000 seeds, 400 operations each, log sync on, torn writes on
-    539392 writes acknowledged, 208420 reads checked against the model
-     65872 power cuts while running
-     62098 power cuts during recovery
-     32855 in-flight writes kept, 19978 lost
+    535187 writes acknowledged, 208468 reads checked against the model
+     73427 power cuts while running
+     51884 power cuts during recovery
+     37066 in-flight writes kept, 23088 lost
          0 acknowledged writes lost
-    108162 flushes, 82862 compactions, deepest level 4
-no violation in 23.4s
+    112543 flushes, 71929 compactions, deepest level 3
+no violation in 17.9s
 ```
 
 ## Run it
@@ -44,7 +44,7 @@ Needs Rust 1.82 or newer and nothing else.
 
 ```bash
 git clone https://github.com/forgehk/forge-db && cd forge-db
-cargo test --release                              # 73 tests, about ten seconds
+cargo test --release                              # 75 tests, about ten seconds
 cargo run --release -- torture --seeds 500        # the crash simulator
 cargo run --release -- /tmp/bench-dir bench       # the benchmark, in a fresh directory
 ```
@@ -66,6 +66,7 @@ for entry in db.scan("user/", Some(b"user0")) {    // ordered, start inclusive, 
     let (key, value) = entry?;
 }
 let newest = db.scan_rev("user/", Some(b"user0")).next(); // same bounds, last key first
+let gone = db.delete_range("user/", Some(b"user0"))?; // one atomic batch, returns the count
 ```
 
 ## How it works
@@ -161,7 +162,7 @@ The suite also turns the disk into a liar: one that reports success for file syn
 
 ### Tests
 
-73 tests: 42 unit tests beside the code, 18 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
+75 tests: 42 unit tests beside the code, 20 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
 
 ### Benchmark
 
@@ -183,6 +184,7 @@ The synced figure measures that VM's disk more than this code. I have not compar
 
 - **One writer, no background work.** A flush or a compaction runs inside the write that triggers it, so that write stalls for as long as the merge takes. Sharing the handle between threads means a mutex around all of it.
 - **No snapshots, no transactions.** A batch is atomic and that is all. A scan borrows the handle, so nothing can be written while it is open.
+- **Range deletes are point deletes underneath.** `delete_range` scans the range and writes one deletion marker per live key in a single batch, so it costs as much as deleting those keys one by one and holds their names in memory until the batch is written. There are no range tombstones.
 - **No block cache, no value compression.** Keys inside a block are stored as the suffix they do not share with the key before it, and that is the only compression. Every lookup that reaches a table reads a block and checks its checksum again, leaning on the operating system's page cache.
 - **Every table's index and filter stay in memory** for as long as the table is live.
 - **One handle per directory.** Opening takes an exclusive lock on a `LOCK` file (`flock` on Unix, an unshared handle on Windows), and a second open fails until the first handle is dropped. The lock is advisory on Unix: it stops another forge-db, not a program that edits the files by hand. Network file systems may not honour it.
