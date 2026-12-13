@@ -333,21 +333,53 @@ impl Run<'_> {
             .collect()
     }
 
+    /// A key range for a scan or a range delete, start inclusive, end exclusive.
+    fn random_range(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let (a, b) = (self.rng.below(self.config.keys + 4), self.rng.below(self.config.keys + 4));
+        (key(a.min(b)), key(a.max(b)))
+    }
+
+    /// Record a batch the engine accepted. `flushes` is the flush count from before the write.
+    fn acknowledge(&mut self, db: &Db, batch: Vec<Op>, flushes: u64) {
+        apply(&mut self.model, &batch);
+        self.history.push(batch);
+        self.report.writes += 1;
+        if self.config.sync_writes || db.stats().flushes != flushes {
+            self.durable = self.history.len();
+        }
+    }
+
     /// One random operation against the database and the model.
     fn operate(&mut self, db: &mut Db) -> Result<(), Problem> {
         match self.rng.below(100) {
-            0..=69 => {
+            0..=67 => {
                 let batch = self.random_batch();
                 let flushes = db.stats().flushes;
                 if let Err(err) = db.write(Batch::from(batch.clone())) {
                     self.in_flight = Some(batch);
                     return Err(Problem::Refused(format!("write failed: {err}")));
                 }
-                apply(&mut self.model, &batch);
-                self.history.push(batch);
-                self.report.writes += 1;
-                if self.config.sync_writes || db.stats().flushes != flushes {
-                    self.durable = self.history.len();
+                self.acknowledge(db, batch, flushes);
+            }
+            68..=69 => {
+                // A range delete is one batch holding a deletion for each live key in the range.
+                let (start, end) = self.random_range();
+                let batch: Vec<Op> = self.model.range(start.clone()..end.clone()).map(|(key, _)| (key.clone(), None)).collect();
+                let flushes = db.stats().flushes;
+                match db.delete_range(&start, Some(&end)) {
+                    Err(err) => {
+                        self.in_flight = (!batch.is_empty()).then_some(batch);
+                        return Err(Problem::Refused(format!("range delete failed: {err}")));
+                    }
+                    Ok(deleted) if deleted != batch.len() => {
+                        let (from, to) = (show(&start), show(&end));
+                        return Err(Problem::Wrong(format!(
+                            "delete_range({from}..{to}) deleted {deleted} keys, the model has {}",
+                            batch.len()
+                        )));
+                    }
+                    Ok(_) if batch.is_empty() => {}
+                    Ok(_) => self.acknowledge(db, batch, flushes),
                 }
             }
             70..=72 => {
@@ -367,8 +399,7 @@ impl Run<'_> {
                 self.report.reads += 1;
             }
             _ => {
-                let (a, b) = (self.rng.below(self.config.keys + 4), self.rng.below(self.config.keys + 4));
-                let (start, end) = (key(a.min(b)), key(a.max(b)));
+                let (start, end) = self.random_range();
                 let got: Result<Vec<(Vec<u8>, Vec<u8>)>, _> = db.scan(&start, Some(&end)).collect();
                 let got = got.map_err(|err| Problem::Wrong(format!("scan failed: {err}")))?;
                 let want: Vec<(Vec<u8>, Vec<u8>)> =
