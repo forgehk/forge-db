@@ -218,6 +218,65 @@ fn deleting_everything_and_compacting_leaves_no_tables() {
 }
 
 #[test]
+fn delete_range_removes_exactly_the_live_keys_in_its_bounds() {
+    let fs = SimFs::new(1);
+    let mut db = open(&fs, small_options(true));
+    for index in 0..400 {
+        db.put(key(index), "some value that takes up room").unwrap();
+    }
+    assert!(db.stats().deepest_level().unwrap() >= 1, "the range should span tables as well as the memtable");
+    db.delete(key(120)).unwrap();
+    db.put(key(130), "rewritten").unwrap();
+
+    // 100..200 minus the key already deleted.
+    assert_eq!(db.delete_range(key(100), Some(key(200).as_bytes())).unwrap(), 99);
+    assert_eq!(db.delete_range(key(100), Some(key(200).as_bytes())).unwrap(), 0, "nothing is left to delete");
+    assert_eq!(db.get(key(99)).unwrap(), Some(b"some value that takes up room".to_vec()));
+    assert_eq!(db.get(key(130)).unwrap(), None);
+    assert_eq!(db.get(key(200)).unwrap(), Some(b"some value that takes up room".to_vec()), "the end is exclusive");
+
+    // No upper bound: everything from the start key on.
+    assert_eq!(db.delete_range(key(350), None).unwrap(), 50);
+    let expected: Vec<String> = (0..100).chain(200..350).map(key).collect();
+    let found: Vec<String> = all(&db).into_iter().map(|(key, _)| key).collect();
+    assert_eq!(found, expected);
+
+    drop(db);
+    let mut db = open(&fs, small_options(true));
+    let found: Vec<String> = all(&db).into_iter().map(|(key, _)| key).collect();
+    assert_eq!(found, expected, "the deletions survive a reopen");
+    db.compact().unwrap();
+    assert_eq!(db.verify().unwrap(), 250);
+}
+
+#[test]
+fn a_range_delete_is_one_batch_across_a_crash() {
+    let fs = SimFs::new(1);
+    let mut db = open(&fs, Options::default());
+    for index in 0..50 {
+        db.put(key(index), "v").unwrap();
+    }
+
+    // The power goes before the batch reaches the log: every key is still there.
+    fs.crash_after(0);
+    assert!(matches!(db.delete_range(key(10), Some(key(40).as_bytes())), Err(Error::Io(_))));
+    fs.disarm();
+    assert!(matches!(db.delete_range(key(10), Some(key(40).as_bytes())), Err(Error::Failed)));
+    drop(db);
+    fs.crash();
+    let mut db = open(&fs, Options::default());
+    assert_eq!(all(&db).len(), 50);
+
+    // An acknowledged range delete with synced writes survives the power going straight after.
+    assert_eq!(db.delete_range(key(10), Some(key(40).as_bytes())).unwrap(), 30);
+    drop(db);
+    fs.crash();
+    let db = open(&fs, Options::default());
+    let found: Vec<String> = all(&db).into_iter().map(|(key, _)| key).collect();
+    assert_eq!(found, (0..10).chain(40..50).map(key).collect::<Vec<_>>());
+}
+
+#[test]
 fn values_larger_than_a_block_and_larger_than_the_memtable_round_trip() {
     let fs = SimFs::new(1);
     let mut db = open(&fs, small_options(true));
