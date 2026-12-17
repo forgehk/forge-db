@@ -26,6 +26,10 @@
 //! the manifest does not mention are leftovers from an interrupted flush or
 //! compaction and are removed.
 //!
+//! Replaying a log stops at its first bad record. A power cut leaves at most a
+//! bad tail, but [`Db::recovery`] also says when intact records follow the bad
+//! one, and [`Options::refuse_damaged_log`] turns that into an error.
+//!
 //! # Levels
 //!
 //! Level 0 holds flushed memtables, newest first, and its tables may overlap.
@@ -77,6 +81,13 @@ pub struct Options {
     pub level_multiplier: u64,
     /// Compaction starts a new output table at about this size.
     pub target_table_bytes: u64,
+    /// Fail to open, changing nothing on disk, if a log has intact records after a bad one.
+    /// Off, those records are dropped with the log and only [`Db::recovery`] tells.
+    ///
+    /// With `sync_writes` on, a power cut cannot cause this, so it means the file was
+    /// damaged and acknowledged writes are gone. With `sync_writes` off it can also
+    /// happen when the writes a power cut lost were not the very last ones.
+    pub refuse_damaged_log: bool,
 }
 
 impl Default for Options {
@@ -90,6 +101,7 @@ impl Default for Options {
             level_base_bytes: 16 << 20,
             level_multiplier: 10,
             target_table_bytes: 4 << 20,
+            refuse_damaged_log: false,
         }
     }
 }
@@ -166,6 +178,19 @@ impl Stats {
     }
 }
 
+/// What opening the database found in its log.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Recovery {
+    /// Batches read back from the log.
+    pub batches: usize,
+    /// Bytes ignored from the first bad record on. A write that was in flight when the
+    /// power went leaves some, and losing it is expected.
+    pub dropped_bytes: usize,
+    /// Intact batches that were dropped because an earlier record was bad. See
+    /// [`Options::refuse_damaged_log`] for what a number above zero means.
+    pub stranded_batches: usize,
+}
+
 pub struct Db {
     fs: Arc<dyn Fs>,
     options: Options,
@@ -178,6 +203,7 @@ pub struct Db {
     /// Where the last size-triggered compaction of each level stopped, so the next one moves on.
     cursors: Vec<Option<Vec<u8>>>,
     counters: Stats,
+    recovery: Recovery,
     failed: bool,
 }
 
@@ -309,8 +335,20 @@ impl Db {
         logs.sort_unstable();
 
         let (mut mem, mut mem_bytes) = (Memtable::new(), 0);
+        let mut recovery = Recovery::default();
         for number in logs {
-            for batch in wal::replay(&fs.read_all(&wal_name(number))?) {
+            let log = wal::replay(&fs.read_all(&wal_name(number))?);
+            if options.refuse_damaged_log && log.stranded_batches > 0 {
+                return Err(Error::Corruption(format!(
+                    "log {number:06} has a bad record after {} good ones, and {} intact ones after that",
+                    log.batches.len(),
+                    log.stranded_batches
+                )));
+            }
+            recovery.batches += log.batches.len();
+            recovery.dropped_bytes += log.dropped_bytes;
+            recovery.stranded_batches += log.stranded_batches;
+            for batch in log.batches {
                 for (key, value) in batch {
                     apply(&mut mem, &mut mem_bytes, key, value);
                 }
@@ -330,6 +368,7 @@ impl Db {
             next_file,
             cursors: vec![None; LEVELS],
             counters: Stats::default(),
+            recovery,
             failed: false,
         };
         db.counters.flushes += recovered as u64;
@@ -492,6 +531,11 @@ impl Db {
             })
             .collect();
         Stats { memtable_entries: self.mem.len(), memtable_bytes: self.mem_bytes, levels, ..self.counters.clone() }
+    }
+
+    /// What opening this handle read from the log, and what it had to drop.
+    pub fn recovery(&self) -> &Recovery {
+        &self.recovery
     }
 
     /// Read every block of every table, checking checksums, key order and the level
