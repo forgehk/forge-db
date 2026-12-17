@@ -32,7 +32,7 @@ pub mod torture;
 pub mod util;
 pub mod wal;
 
-pub use db::{Batch, Db, LevelStats, Options, Scan, Stats};
+pub use db::{Batch, Db, LevelStats, Options, Recovery, Scan, Stats};
 
 /// One write: a key and its new value, or `None` to delete the key.
 pub type Op = (Vec<u8>, Option<Vec<u8>>);
