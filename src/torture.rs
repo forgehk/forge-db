@@ -20,6 +20,10 @@
 //! * With `sync_writes` off, `k` is at least the number of batches that had been
 //!   acknowledged at the last flush.
 //!
+//! With `sync_writes` on, only the last record of a log can be torn, so recovery
+//! must never report intact records after a bad one. Every open in such a run
+//! refuses a damaged log, and a refusal counts as a violation.
+//!
 //! While the database is running, every read is also compared against the model.
 
 use std::collections::BTreeMap;
@@ -63,6 +67,7 @@ pub fn small_options(sync_writes: bool) -> Options {
         level_base_bytes: 2_500,
         level_multiplier: 3,
         target_table_bytes: 900,
+        refuse_damaged_log: sync_writes,
     }
 }
 
