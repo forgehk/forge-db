@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use forgedb::fs::{Fs, SimFs};
 use forgedb::torture::{run, small_options, Config};
-use forgedb::{Batch, Db, Error, Options};
+use forgedb::{Batch, Db, Error, Options, Recovery};
 
 fn open(fs: &SimFs, options: Options) -> Db {
     Db::open(Arc::new(fs.clone()), options).unwrap()
@@ -335,6 +335,60 @@ fn open_refuses_a_damaged_manifest_and_a_missing_table() {
         Err(Error::Corruption(why)) => assert!(why.contains("missing"), "{why}"),
         other => panic!("opened with a table missing: {:?}", other.map(|_| ())),
     }
+}
+
+#[test]
+fn damage_in_the_middle_of_the_log_is_reported_and_can_be_refused() {
+    let fs = SimFs::new(1);
+    let mut db = open(&fs, Options::default());
+    let log = fs.list().unwrap().into_iter().find(|name| name.ends_with(".wal")).unwrap();
+    db.put("a", "1").unwrap();
+    let second = fs.file_len(&log).unwrap();
+    for (key, value) in [("b", "2"), ("c", "3"), ("d", "4")] {
+        db.put(key, value).unwrap();
+    }
+    let end = fs.file_len(&log).unwrap();
+    drop(db);
+    assert!(fs.corrupt(&log, second + 10));
+
+    // Refusing leaves the log alone, so it can be refused again or copied away.
+    let before = fs.read_all(&log).unwrap();
+    for _ in 0..2 {
+        match Db::open(Arc::new(fs.clone()), Options { refuse_damaged_log: true, ..Options::default() }) {
+            Err(Error::Corruption(what)) => assert!(what.contains("2 intact ones"), "{what}"),
+            other => panic!("expected a corruption error, got {:?}", other.map(|_| "a database")),
+        }
+    }
+    assert_eq!(fs.read_all(&log).unwrap(), before);
+
+    let db = open(&fs, Options::default());
+    assert_eq!(all(&db), vec![("a".to_string(), "1".to_string())]);
+    assert_eq!(*db.recovery(), Recovery { batches: 1, dropped_bytes: end - second, stranded_batches: 2 });
+    drop(db);
+
+    // The damaged log is gone now, so the next open has nothing to report.
+    let db = open(&fs, Options { refuse_damaged_log: true, ..Options::default() });
+    assert_eq!(*db.recovery(), Recovery::default());
+}
+
+#[test]
+fn a_write_cut_short_by_a_crash_is_not_taken_for_damage() {
+    let mut torn = 0;
+    for seed in 0..50 {
+        let fs = SimFs::new(seed);
+        let mut db = open(&fs, Options::default());
+        db.put("kept", "1").unwrap();
+        fs.crash_after(0);
+        assert!(db.put("in flight", "2").is_err());
+        drop(db);
+        fs.crash();
+
+        let db = open(&fs, Options { refuse_damaged_log: true, ..Options::default() });
+        assert_eq!(db.get("kept").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.recovery().stranded_batches, 0);
+        torn += (db.recovery().dropped_bytes > 0) as u32;
+    }
+    assert!(torn > 0, "some seeds should leave part of the write behind");
 }
 
 #[test]
