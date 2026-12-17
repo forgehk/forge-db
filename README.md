@@ -44,7 +44,7 @@ Needs Rust 1.82 or newer and nothing else.
 
 ```bash
 git clone https://github.com/forgehk/forge-db && cd forge-db
-cargo test --release                              # 75 tests, about ten seconds
+cargo test --release                              # 78 tests, about ten seconds
 cargo run --release -- torture --seeds 500        # the crash simulator
 cargo run --release -- /tmp/bench-dir bench       # the benchmark, in a fresh directory
 ```
@@ -95,7 +95,7 @@ A read checks the memtable, then level 0 from newest to oldest, then one table p
 
 | File | What it holds | Code |
 | --- | --- | --- |
-| `NNNNNN.wal` | One checksummed record per batch. Replay stops at the first record that is cut short or fails its checksum. | [`wal.rs`](src/wal.rs) |
+| `NNNNNN.wal` | One checksummed record per batch. Replay stops at the first record that is cut short or fails its checksum, and counts any intact ones after it. | [`wal.rs`](src/wal.rs) |
 | `NNNNNN.sst` | Sorted entries in checksummed blocks, each key stored as the bytes it does not share with the key before it, then a Bloom filter, a block index and a footer. Never modified once written. | [`sstable.rs`](src/sstable.rs), [`bloom.rs`](src/bloom.rs) |
 | `MANIFEST` | Which tables are live, at which level, and which log is current. Replaced whole, never edited. | [`manifest.rs`](src/manifest.rs) |
 | `LOCK` | Empty. Held with an exclusive lock while a handle has the directory open, so a second handle, in the same process or another, is refused. | [`fs.rs`](src/fs.rs) |
@@ -131,6 +131,8 @@ Number the write batches in the order they were issued. After every recovery the
 - With `sync_writes` on, it is at least the number of batches acknowledged. Nothing acknowledged is lost.
 - With `sync_writes` off, it is at least the number acknowledged at the last flush. Recent writes can go, older ones cannot, and the order never changes.
 
+With `sync_writes` on there is one more rule. Only the last record of a log can be torn, so a recovery that finds intact records after a bad one is a violation too.
+
 Every read while the database is running is checked against the same model, and after each recovery every table is read end to end to check checksums, key order and the level invariants.
 
 ### Does the checker have teeth
@@ -162,7 +164,7 @@ The suite also turns the disk into a liar: one that reports success for file syn
 
 ### Tests
 
-75 tests: 42 unit tests beside the code, 20 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
+78 tests: 43 unit tests beside the code, 22 on the engine through its public API, 8 crash-simulator runs, 4 that drive the command line as a real process, and a doc test. CI runs them on Linux and Windows, then 1,000 seeds of the simulator in each durability mode, and checks that the dependency tree is exactly one crate.
 
 ### Benchmark
 
@@ -188,7 +190,7 @@ The synced figure measures that VM's disk more than this code. I have not compar
 - **No block cache, no value compression.** Keys inside a block are stored as the suffix they do not share with the key before it, and that is the only compression. Every lookup that reaches a table reads a block and checks its checksum again, leaning on the operating system's page cache.
 - **Every table's index and filter stay in memory** for as long as the table is live.
 - **One handle per directory.** Opening takes an exclusive lock on a `LOCK` file (`flock` on Unix, an unshared handle on Windows), and a second open fails until the first handle is dropped. The lock is advisory on Unix: it stops another forge-db, not a program that edits the files by hand. Network file systems may not honour it.
-- **Log replay stops at the first bad record.** That is right for a torn tail. Damage in the middle of a log would also cut off the good records after it, without an error.
+- **Log replay stops at the first bad record.** That is right for a torn tail. Damage in the middle of a log also cuts off the good records after it: they are not applied, because a write before them is missing. By default the database still opens, `Db::recovery()` says how many were dropped, and the damaged log is deleted. With `refuse_damaged_log` set, opening fails instead and leaves every file as it was. The option is off by default because with `sync_writes` off a power cut can leave the same picture. The command line uses the default and does not print the count.
 - **Corruption is detected, not repaired.** A bad block in a table or a bad manifest is an error, and there is no repair tool.
 - **The disk model has limits.** It never damages synced bytes, never reorders directory changes, and does not model a sync that fails and leaves the cache in an unknown state. After any storage error the handle refuses further writes and has to be reopened, which is the conservative answer to that last case.
 - **On Windows the directory sync does nothing,** because the platform offers no way to do it.
